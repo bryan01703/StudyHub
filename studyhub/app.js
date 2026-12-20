@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const express = require('express');
 const session = require('express-session');
+const pgSession = require('connect-pg-simple')(session);
 const path = require('path');
 
 const gradeRoutes = require('./routes/grades');
@@ -14,18 +15,34 @@ const marketplaceRoutes = require('./routes/marketplace');
 const announcementsRoutes = require('./routes/announcements');
 const tutorRoutes = require('./routes/tutors');
 const seedAdmin = require('./database/seed_admin');
+const { pool } = require('./config/db');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.set('view engine', 'ejs');
+app.set('views', path.join(__dirname, 'views'));
 
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, 'public')));
+// Vercel sits behind a proxy; needed so secure cookies work
+app.set('trust proxy', 1);
+
 app.use(session({
+  store: new pgSession({
+    pool,
+    tableName: 'session', // created by supabase_schema.sql
+    pruneSessionInterval: false, // no background timers on serverless
+  }),
   secret: process.env.SESSION_SECRET || 'studyhub-dev-secret',
   resave: false,
   saveUninitialized: false,
+  cookie: {
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    secure: process.env.NODE_ENV === 'production',
+    httpOnly: true,
+    sameSite: 'lax',
+  },
 }));
 
 app.use((req, res, next) => {

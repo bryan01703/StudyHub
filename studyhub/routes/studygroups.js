@@ -237,7 +237,7 @@ router.post('/studygroups/:id/join', requireAuth, async (req, res) => {
     }
 
     await pool.execute(
-      'INSERT IGNORE INTO study_group_members (group_id, user_id) VALUES (?, ?)',
+      'INSERT INTO study_group_members (group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING',
       [id, req.session.userId]
     );
     res.redirect('/studygroups/' + id);

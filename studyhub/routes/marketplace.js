@@ -1,23 +1,32 @@
 const express = require('express');
-const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const { createClient } = require('@supabase/supabase-js');
 const pool = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
 
-const uploadDir = path.join(__dirname, '..', 'uploads', 'marketplace');
-fs.mkdirSync(uploadDir, { recursive: true });
+// Files live in a private Supabase Storage bucket (Vercel's disk is read-only)
+const BUCKET = process.env.SUPABASE_BUCKET || 'marketplace';
+let supabaseClient = null;
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => {
-    const safeExt = path.extname(file.originalname).toLowerCase();
-    const uniqueName = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, uniqueName + safeExt);
-  },
-});
+function getSupabase() {
+  if (!supabaseClient) {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      throw new Error('File storage is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).');
+    }
+    supabaseClient = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+  }
+  return supabaseClient;
+}
+
+// Keep files in memory, then push to Supabase
+const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
   const allowedExts = ['.pdf', '.doc', '.docx', '.ppt', '.pptx', '.txt', '.png', '.jpg', '.jpeg'];
@@ -33,7 +42,7 @@ const fileFilter = (req, file, cb) => {
 const upload = multer({
   storage,
   fileFilter,
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 4 * 1024 * 1024 }, // Vercel rejects request bodies over ~4.5MB
 });
 
 function escapeHtml(value) {
@@ -120,14 +129,34 @@ async function getNoteById(noteId) {
   return rows[0] || null;
 }
 
-async function deleteAttachedFile(note) {
-  const safeName = safeUploadedFileName(note && note.file_path);
+async function saveUploadedFile(file) {
+  if (!file) return null;
+
+  const ext = path.extname(file.originalname).toLowerCase();
+  const storedName = Date.now() + '-' + Math.round(Math.random() * 1e9) + ext;
+
+  const { error } = await getSupabase()
+    .storage.from(BUCKET)
+    .upload(storedName, file.buffer, { contentType: file.mimetype, upsert: false });
+
+  if (error) throw error;
+  return storedName;
+}
+
+async function removeStoredFile(storedName) {
+  const safeName = safeUploadedFileName(storedName);
   if (!safeName) return;
 
-  const fullPath = path.join(uploadDir, safeName);
-  if (fs.existsSync(fullPath)) {
-    fs.unlinkSync(fullPath);
+  try {
+    const { error } = await getSupabase().storage.from(BUCKET).remove([safeName]);
+    if (error) console.error('Storage remove error:', error.message);
+  } catch (err) {
+    console.error('Storage remove error:', err.message);
   }
+}
+
+async function deleteAttachedFile(note) {
+  await removeStoredFile(note && note.file_path);
 }
 
 function applyClientFilters(rows, req) {
@@ -157,7 +186,7 @@ function getQueryMessage(req) {
   }
 
   if (req.query.error === 'upload') {
-    return '<div class="alert alert-error">Upload failed. Check that the file type is allowed and under 10MB.</div>';
+    return '<div class="alert alert-error">Upload failed. Check that the file type is allowed and under 4MB.</div>';
   }
 
   return '';
@@ -210,7 +239,7 @@ function renderIndex(req, res, notes, options = {}) {
           <div class="form-group">
             <label for="noteFile">Attach File</label>
             <input id="noteFile" type="file" name="noteFile" accept=".pdf,.doc,.docx,.ppt,.pptx,.txt,.png,.jpg,.jpeg">
-            <small class="helper-text">PDF, DOC, DOCX, PPT, PPTX, TXT, PNG, JPG, JPEG. Max 10MB.</small>
+            <small class="helper-text">PDF, DOC, DOCX, PPT, PPTX, TXT, PNG, JPG, JPEG. Max 4MB.</small>
           </div>
 
           <button class="btn" type="submit">Add Note</button>
@@ -349,11 +378,14 @@ router.post('/add', requireAuth, upload.single('noteFile'), async (req, res) => 
   const description = String(req.body.description || '').trim();
 
   if (!title || !module || !description) {
-    if (req.file) fs.unlinkSync(req.file.path);
     return res.redirect('/marketplace?error=missing-fields');
   }
 
+  let storedName = null;
+
   try {
+    storedName = await saveUploadedFile(req.file);
+
     await pool.execute(
       `INSERT INTO marketplace_notes
        (user_id, title, description, module, price, file_name, file_path)
@@ -365,15 +397,15 @@ router.post('/add', requireAuth, upload.single('noteFile'), async (req, res) => 
         module,
         price,
         req.file ? req.file.originalname : null,
-        req.file ? req.file.filename : null,
+        storedName,
       ]
     );
 
     res.redirect('/marketplace');
   } catch (err) {
     console.error('Marketplace add error:', err.message);
-    if (req.file) fs.unlinkSync(req.file.path);
-    res.redirect('/marketplace');
+    await removeStoredFile(storedName);
+    res.redirect('/marketplace?error=upload');
   }
 });
 
@@ -396,25 +428,28 @@ router.post('/edit/:id', requireAuth, upload.single('noteFile'), async (req, res
   const description = String(req.body.description || '').trim();
 
   if (!title || !module || !description) {
-    if (req.file) fs.unlinkSync(req.file.path);
     return res.redirect('/marketplace/edit/' + encodeURIComponent(req.params.id));
   }
+
+  let newStoredName = null;
 
   try {
     const note = await getNoteById(req.params.id);
     if (!canEditNote(req, note)) {
-      if (req.file) fs.unlinkSync(req.file.path);
       return res.redirect('/marketplace');
     }
 
     if (req.file) {
-      await deleteAttachedFile(note);
+      newStoredName = await saveUploadedFile(req.file);
+
       await pool.execute(
         `UPDATE marketplace_notes
          SET title = ?, description = ?, module = ?, price = ?, file_name = ?, file_path = ?
          WHERE note_id = ?`,
-        [title, description, module, price, req.file.originalname, req.file.filename, req.params.id]
+        [title, description, module, price, req.file.originalname, newStoredName, req.params.id]
       );
+
+      await deleteAttachedFile(note);
     } else {
       await pool.execute(
         `UPDATE marketplace_notes
@@ -427,8 +462,8 @@ router.post('/edit/:id', requireAuth, upload.single('noteFile'), async (req, res
     res.redirect('/marketplace');
   } catch (err) {
     console.error('Marketplace edit save error:', err.message);
-    if (req.file) fs.unlinkSync(req.file.path);
-    res.redirect('/marketplace');
+    await removeStoredFile(newStoredName);
+    res.redirect('/marketplace?error=upload');
   }
 });
 
@@ -457,10 +492,14 @@ router.get('/files/:filename', requireAuth, async (req, res) => {
 
     if (rows.length === 0) return res.redirect('/marketplace');
 
-    const fullPath = path.join(uploadDir, safeName);
-    if (!fs.existsSync(fullPath)) return res.redirect('/marketplace');
+    // Short-lived signed link to the private file
+    const { data, error } = await getSupabase()
+      .storage.from(BUCKET)
+      .createSignedUrl(safeName, 60, { download: rows[0].file_name || safeName });
 
-    res.download(fullPath, rows[0].file_name || safeName);
+    if (error || !data) throw error || new Error('No signed URL returned');
+
+    res.redirect(data.signedUrl);
   } catch (err) {
     console.error('Marketplace file download error:', err.message);
     res.redirect('/marketplace');
