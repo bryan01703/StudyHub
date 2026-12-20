@@ -181,9 +181,9 @@ router.post('/tutors/profile', async (req, res) => {
     await pool.execute(
       `INSERT INTO tutor_profiles (user_id, headline, subjects, about, hourly_rate)
        VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         headline = VALUES(headline), subjects = VALUES(subjects),
-         about = VALUES(about), hourly_rate = VALUES(hourly_rate)`,
+       ON CONFLICT (user_id) DO UPDATE SET
+         headline = EXCLUDED.headline, subjects = EXCLUDED.subjects,
+         about = EXCLUDED.about, hourly_rate = EXCLUDED.hourly_rate`,
       [req.session.userId, headline, subjects, about, hourlyRate]
     );
     res.redirect('/tutors?message=saved');
@@ -215,7 +215,7 @@ router.post('/tutors/:id/reviews', async (req, res) => {
     await pool.execute(
       `INSERT INTO tutor_reviews (tutor_id, reviewer_id, rating, comment)
        VALUES (?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE rating = VALUES(rating), comment = VALUES(comment)`,
+       ON CONFLICT (tutor_id, reviewer_id) DO UPDATE SET rating = EXCLUDED.rating, comment = EXCLUDED.comment`,
       [tutorId, req.session.userId, rating, comment]
     );
     res.redirect('/tutors/' + tutorId + '?message=reviewed');

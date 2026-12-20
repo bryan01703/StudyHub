@@ -309,9 +309,9 @@ router.post('/grades/save', requireAuth, async (req, res) => {
          maximum_score
        )
        VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         score = VALUES(score),
-         maximum_score = VALUES(maximum_score)`,
+       ON CONFLICT (user_id, module_code, assessment_code) DO UPDATE SET
+         score = EXCLUDED.score,
+         maximum_score = EXCLUDED.maximum_score`,
       [
         req.session.userId,
         module_code,
@@ -401,8 +401,8 @@ router.post(
              weight
            )
            VALUES (?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             weight = VALUES(weight)`,
+           ON CONFLICT (user_id, module_code, assessment_code) DO UPDATE SET
+             weight = EXCLUDED.weight`,
           [
             req.session.userId,
             module_code,
@@ -478,8 +478,8 @@ router.post(
         `INSERT INTO user_module_credits
          (user_id, module_code, credits)
          VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           credits = VALUES(credits)`,
+         ON CONFLICT (user_id, module_code) DO UPDATE SET
+           credits = EXCLUDED.credits`,
         [
           req.session.userId,
           module_code,

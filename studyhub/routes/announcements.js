@@ -275,7 +275,7 @@ router.post(
         `INSERT INTO announcement_reads
          (announcement_id, user_id)
          VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE
+         ON CONFLICT (announcement_id, user_id) DO UPDATE SET
            read_at = CURRENT_TIMESTAMP`,
         [
           req.params.id,
